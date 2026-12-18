@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
-MAX_SOURCE = 10_000
+MAX_SOURCE = 30_000
 MAX_FILE = 10 * 1024 * 1024
 STAGES = [
     ("planning", "Planning", "Identify objectives, topics and a revision schedule."),
