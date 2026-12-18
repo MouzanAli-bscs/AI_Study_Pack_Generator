@@ -9,6 +9,7 @@ import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -191,7 +192,12 @@ def validate_plan(result):
 
 def validate_content(result, context):
     keys = {k for k in context["profile"]["sections"] if k in CONTENT}
-    require(isinstance(result, dict) and set(result) == keys, "Notes must contain exactly the requested content sections.")
+    require(isinstance(result, dict), "Notes must be a JSON object.")
+    missing = keys - set(result)
+    unexpected = set(result) - keys
+    require(not missing and not unexpected, "Notes need these exact keys: " + ", ".join(sorted(keys))
+            + "; missing: " + (", ".join(sorted(missing)) or "none")
+            + "; unexpected fields: " + str(len(unexpected)) + ".")
     for k, v in result.items():
         require(nonempty(v), f"Empty content section: {k}.")
 
@@ -265,12 +271,179 @@ def merge_refinement(patch, context):
         item = change.get("item")
         validate_item(section, item)
         assessment[section][index] = item
-    require(not original["review"]["issues"] or content != original["content"] or assessment != original["assessment"],
-            "Review found issues, but refinement did not make any actual edits.")
+    if original["review"]["issues"] and content == original["content"] and assessment == original["assessment"]:
+        require(any(any(term in change.lower() for term in ("unresolved", "not enough", "insufficient", "cannot verify", "uncertain"))
+                    for change in changes),
+                "Review found issues. Apply a real edit or explicitly identify unresolved issues and why they cannot be safely corrected.")
     validate_content(content, context)
     validate_assessment(assessment, context)
     return {"plan": copy.deepcopy(original["planning"]), "content": content,
             "assessment": assessment, "changes": changes, "edit_count": len(updates) + len(replacements)}
+
+
+def normalized_key(value):
+    return re.sub(r"[^a-z0-9]+", "", str(value).casefold())
+
+
+SECTION_ALIASES = {
+    "summary": ["summary", "notes", "study_notes", "content_summary", "key_explanations", "summary_and_key_explanations", "overview"],
+    "definitions": ["definitions", "key_definitions", "important_definitions", "key_concepts", "key_concepts_and_definitions", "concepts"],
+    "revision": ["revision", "quick_revision", "revision_sheet", "quick_revision_sheet", "revision_notes", "revision_guide"],
+    "mcqs": ["mcqs", "mcq", "multiple_choice", "multiple_choice_questions", "mcqs_with_answer_key"],
+    "short": ["short", "short_questions", "short_answer_questions", "short_questions_with_answers"],
+    "long": ["long", "long_questions", "long_answer_questions", "long_questions_with_answers"],
+    "flashcards": ["flashcards", "flash_cards", "revision_flashcards"],
+}
+
+
+def section_values(result, expected, wrappers):
+    """Recover common aliases and wrappers without inventing missing sections."""
+    if not isinstance(result, dict):
+        return result
+    aliases = {normalized_key(alias): key for key in expected for alias in SECTION_ALIASES[key]}
+    # Prefer exact canonical fields, then recognized names. Do not map one
+    # ambiguous field to several sections or redirect unrelated material.
+    found = {key: result[key] for key in expected if key in result}
+    used_wrappers = set()
+    for wrapper in wrappers:
+        for raw, nested in result.items():
+            if normalized_key(raw) == normalized_key(wrapper) and isinstance(nested, dict):
+                nested_sections = section_values(nested, expected, ())
+                if nested_sections:
+                    used_wrappers.add(raw)
+                    for key, value in nested_sections.items():
+                        found.setdefault(key, value)
+    for raw, value in result.items():
+        key = aliases.get(normalized_key(raw))
+        if raw not in used_wrappers and key and key not in found:
+            found[key] = value
+    return found
+
+
+def markdown_value(value):
+    """Convert structured notes into Markdown while keeping their actual text."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join("- " + text for item in value if (text := markdown_value(item)))
+    if isinstance(value, dict):
+        return "\n".join(f"**{key.replace('_', ' ').title()}:** {text}"
+                         for key, item in value.items() if (text := markdown_value(item)))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def normalize_stage(stage, result, context):
+    """Normalize safe formatting differences; semantic validation still runs."""
+    if not isinstance(result, dict):
+        return result
+    if stage == "content":
+        keys = [key for key in context["profile"]["sections"] if key in CONTENT]
+        values = section_values(result, keys, ("content", "notes", "study_notes", "content_generation", "sections"))
+        return {key: markdown_value(value) for key, value in values.items()}
+    if stage == "assessment":
+        counts = context["profile"]["counts"]
+        values = section_values(result, list(counts), ("assessment", "questions", "practice", "sections"))
+        for key, items in list(values.items()):
+            if not isinstance(items, list):
+                continue
+            valid = []
+            seen = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item = dict(item)
+                if key == "mcqs":
+                    options, answer = item.get("options"), item.get("answer")
+                    if isinstance(options, list) and len(options) == 4 and isinstance(answer, str):
+                        answer = answer.strip()
+                        if answer.upper() in ("A", "B", "C", "D"):
+                            item["answer"] = ord(answer.upper()) - ord("A")
+                        elif answer in ("0", "1", "2", "3"):
+                            item["answer"] = int(answer)
+                        elif answer in options:
+                            item["answer"] = options.index(answer)
+                try:
+                    validate_item(key, item)
+                except InvalidOutput:
+                    continue
+                prompt_key = "front" if key == "flashcards" else "question"
+                signature = item[prompt_key].strip().casefold()
+                if signature not in seen:
+                    valid.append(item)
+                    seen.add(signature)
+            # Discard only surplus or invalid/duplicate items. Insufficient
+            # valid items still trigger a retry instead of unsupported filler.
+            values[key] = valid[:counts[key]]
+        return values
+    if stage == "refinement":
+        updates = result.get("content_updates")
+        replacements = result.get("assessment_updates")
+        if isinstance(updates, dict):
+            updates = {key: value for key, value in updates.items() if value is not None and value != ""}
+        if isinstance(replacements, dict):
+            flat = []
+            for section, entries in replacements.items():
+                if not isinstance(entries, list):
+                    return result
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        return result
+                    flat.append({**entry, "section": section})
+            replacements = flat
+        return {**result, "content_updates": updates, "assessment_updates": replacements}
+    return result
+
+
+def object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+def array_schema(items, count=None):
+    schema = {"type": "array", "items": items}
+    if count is not None:
+        schema.update(minItems=count, maxItems=count)
+    return schema
+
+
+def response_schema(stage, profile):
+    """A dynamic JSON Schema matching the student's selected sections."""
+    string = {"type": "string"}
+    integer = {"type": "integer"}
+    strings = array_schema(string)
+    content_keys = [key for key in profile.get("sections", []) if key in CONTENT]
+    counts = profile.get("counts", {})
+    items = {
+        "mcqs": object_schema({"question": string, "options": array_schema(string, 4),
+                               "answer": {"type": "integer", "enum": [0, 1, 2, 3]}, "explanation": string}),
+        "short": object_schema({"question": string, "answer": string}),
+        "long": object_schema({"question": string, "answer": string}),
+        "flashcards": object_schema({"front": string, "back": string}),
+    }
+    if stage in ("chunk", "merge"):
+        return object_schema({"digest": string})
+    if stage == "planning":
+        return object_schema({"title": string, "topics": strings, "objectives": strings, "schedule": strings})
+    if stage == "content":
+        return object_schema({key: string for key in content_keys})
+    if stage == "assessment":
+        return object_schema({key: array_schema(items[key], n) for key, n in counts.items()})
+    if stage == "review":
+        return object_schema({"scores": object_schema({key: integer for key in SCORES}),
+                              "issues": array_schema(object_schema({
+                                  "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                                  "issue": string, "fix": string})), "summary": string})
+    if stage == "refinement":
+        return object_schema({
+            "content_updates": object_schema({key: {"type": ["string", "null"]} for key in content_keys}),
+            "assessment_updates": object_schema({
+                key: array_schema(object_schema({"index": {"type": "integer", "enum": list(range(n))},
+                                                 "item": items[key]})) for key, n in counts.items()}),
+            "changes": strings,
+        })
+    raise ValueError("Unknown workflow stage.")
 
 
 def validate_stage(stage, result, context):
@@ -323,10 +496,11 @@ def stage_request(stage, context):
             "Prioritize weak/high-value topics using the source; do not invent exam guarantees."
         ),
         "content": (
-            "Generate the requested notes sections following the plan. Return a JSON object with exactly these keys: "
-            + ", ".join(k for k in p["sections"] if k in CONTENT) +
-            ". Each value is a concise Markdown string. Use definitions, examples, comparisons and memory aids where relevant. "
-            "Aim for 200–450 words in total, not repetitive prose."
+            "Generate only the selected notes sections following the plan. Use exact English JSON keys, not headings or translations. "
+            "Do not wrap the result in 'content' or 'notes'. Return this exact object shape with the placeholder values replaced: "
+            + json.dumps({key: "Write this section as Markdown: " + CONTENT[key] for key in p["sections"] if key in CONTENT}) +
+            ". Each value is a concise Markdown string. Do not include assessment sections in this stage. "
+            "Use definitions, examples, comparisons and memory aids where relevant. Aim for 200–450 words in total."
         ),
         "assessment": (
             "Create practice matching the notes and learning objectives. Return an object with exactly the assessment keys "
@@ -345,14 +519,16 @@ def stage_request(stage, context):
             "Recommend changes only to notes or assessment items, since the next stage edits these."
         ),
         "refinement": (
-            "Improve the draft based on review_feedback. Preserve useful material. Return a JSON patch only: "
-            '{"content_updates":{"summary":"replacement text for an existing section"},'
-            '"assessment_updates":[{"section":"mcqs","index":0,"item":{"question":"...","options":["...","...","...","..."],'
-            '"answer":0,"explanation":"..."}}],"changes":["clear description of actual changes"]}. '
-            "Only include content sections and assessment items that genuinely need editing. Use existing section keys and "
-            "zero-based indices. Replacements must contain the complete item, in its original shape. Do not change counts. "
-            'If no fixes are needed, return empty content_updates and assessment_updates with changes ["No changes needed"]. '
-            "If issues are present, apply specific edits addressing as many as possible; mention unresolved issues honestly."
+            "Improve the draft based on review_feedback. Return only a JSON patch with the exact selected section keys. "
+            "Use this object shape: " + json.dumps({
+                "content_updates": {key: None for key in p["sections"] if key in CONTENT},
+                "assessment_updates": {key: [] for key in p["counts"]},
+                "changes": ["Describe actual changes or remaining limitations"],
+            }) + ". For a notes section that needs editing, replace null with the full revised Markdown string. "
+            'For each assessment section, provide an array of edits such as {"index":0,"item":{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"..."}}. '
+            "Use zero-based indices and the complete original item shape for that section. Leave arrays empty for unchanged sections. "
+            "Do not change counts or add extra keys. If issues are present, apply fixes wherever supported by the source; "
+            "mention unresolved issues honestly. If no change is necessary, say so in changes."
         ),
     }
     return prompts[stage] + "\n\nINPUT DATA (JSON):\n" + json.dumps(data, ensure_ascii=False)
@@ -407,9 +583,16 @@ class GroqBackend:
         from groq import Groq
         self.client = Groq(api_key=key, timeout=65, max_retries=0)
         self.model = model
+        self.strict_enabled = model in {
+            "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b",
+            "meta-models/muse-spark-open",
+        }
+        self.extra_attempts = 0
 
     def __call__(self, stage, prompt, correction=""):
-        # A JSON response plus local validation is used for reliable handoffs.
+        # Native constrained JSON generation on supported models, backed up
+        # by local normalization and structural/semantic validation.
+        self.extra_attempts = 0
         limits = {"chunk": 1300, "merge": 1500, "planning": 1400, "content": 2700,
                   "assessment": 4300, "review": 1800, "refinement": 3300}
         kwargs = {"model": self.model, "temperature": 0.25,
@@ -421,7 +604,26 @@ class GroqBackend:
         if self.model.startswith("openai/gpt-oss-"):
             kwargs["reasoning_effort"] = "low"
             kwargs["reasoning_format"] = "hidden"
-        response = self.client.chat.completions.create(**kwargs)
+        if self.strict_enabled:
+            data = json.loads(prompt.split("\n\nINPUT DATA (JSON):\n", 1)[1])
+            schema = response_schema(stage, data["student_profile"])
+            kwargs["response_format"] = {"type": "json_schema",
+                "json_schema": {"name": "study_pack_" + stage, "strict": True, "schema": schema}}
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            # Some gateways/model revisions can reject particular schema
+            # keywords. Fall back to JSON object mode only for HTTP 400
+            # specifically related to schemas/structured outputs.
+            error_text = str(exc).lower()
+            if (self.strict_enabled and getattr(exc, "status_code", None) == 400
+                    and any(word in error_text for word in ("json_schema", "schema", "structured output", "response_format"))):
+                self.strict_enabled = False
+                self.extra_attempts += 1
+                kwargs["response_format"] = {"type": "json_object"}
+                response = self.client.chat.completions.create(**kwargs)
+            else:
+                raise
         choice = response.choices[0]
         if choice.finish_reason == "length":
             raise InvalidOutput("Response was truncated; make the JSON more concise")
@@ -430,6 +632,18 @@ class GroqBackend:
         except (json.JSONDecodeError, TypeError) as exc:
             raise InvalidOutput("Response was not valid JSON") from exc
         return parsed, getattr(getattr(response, "usage", None), "total_tokens", 0) or 0
+
+
+def invoke_backend(context, backend, stage, prompt, correction):
+    """Record actual fallback API calls, without leaking API errors."""
+    try:
+        return backend(stage, prompt, correction)
+    finally:
+        extra = getattr(backend, "extra_attempts", 0)
+        if extra:
+            context["api_calls"] += extra
+            context["events"].append({"stage": stage, "status": "schema_fallback",
+                                      "message": "Server rejected strict schema; JSON fallback active."})
 
 
 def fit_digest(digest, maximum=DIGEST_HARD_LIMIT):
@@ -480,7 +694,7 @@ def preparation_task(context, backend, kind, key, label, data, limit, notify, sl
         notify(context, "preprocessing", f"{label} • attempt {attempt}/2")
         context["api_calls"] += 1
         try:
-            result, tokens = backend(kind, prompt, correction)
+            result, tokens = invoke_backend(context, backend, kind, prompt, correction)
             context["total_tokens"] += tokens
             require(isinstance(result, dict) and set(result) == {"digest"} and nonempty(result.get("digest")),
                     "Return one nonempty digest string in a JSON object.")
@@ -582,8 +796,13 @@ def run_workflow(context, backend, notify=lambda *args: None, sleep=time.sleep):
             notify(context, stage, f"Running • attempt {attempt}/2")
             context["api_calls"] += 1
             try:
-                result, tokens = backend(stage, prompt, correction)
+                result, tokens = invoke_backend(context, backend, stage, prompt, correction)
                 context["total_tokens"] += tokens
+                normalized = normalize_stage(stage, result, context)
+                if normalized != result:
+                    context["events"].append({"stage": stage, "attempt": attempt, "status": "format_normalized",
+                                              "message": "Normalized JSON field names or values; validated content still required."})
+                result = normalized
                 final = validate_stage(stage, result, context)
                 context["outputs"][stage] = result
                 if final is not None:
@@ -1070,6 +1289,33 @@ def self_test():
         text = "x" * size
         result, compacted = fit_digest(text)
         assert len(result) <= DIGEST_HARD_LIMIT and compacted == (size > DIGEST_HARD_LIMIT)
+    # Simulate the exact production failure: nested keys, verbose field names,
+    # extra metadata and non-string Markdown-like data.
+    sample = new_context("OS", "", "English", "Beginner", "Quiz", 30, ["summary", "definitions", "revision", "mcqs"], 5)
+    malformed_notes = {"notes": {"Summary and key explanations": "A summary",
+                                "Key concepts and definitions": {"Process": "Program in execution"},
+                                "Quick revision sheet": ["Remember scheduling"]}, "extra": "ignore"}
+    normalized = normalize_stage("content", malformed_notes, sample)
+    validate_content(normalized, sample)
+    assert set(normalized) == {"summary", "definitions", "revision"} and normalized["summary"] == "A summary"
+    missing = normalize_stage("content", {"summary": "A summary"}, sample)
+    try:
+        validate_content(missing, sample)
+    except InvalidOutput:
+        pass
+    else:
+        raise AssertionError("Missing notes sections must still be rejected")
+    schema = response_schema("content", sample["profile"])
+    assert set(schema["required"]) == {"summary", "definitions", "revision"} and not schema["additionalProperties"]
+    assert response_schema("assessment", sample["profile"])["properties"]["mcqs"]["minItems"] == 5
+    for stage in ("chunk", "merge", "planning", "content", "assessment", "review", "refinement"):
+        assert response_schema(stage, sample["profile"])["type"] == "object"
+    strict_patch = {"content_updates": {"summary": "Better summary", "definitions": None, "revision": None},
+                    "assessment_updates": {"mcqs": [{"index": 0, "item": items[0]}]}, "changes": ["Corrected summary"]}
+    normalized_patch = normalize_stage("refinement", strict_patch, sample)
+    assert normalized_patch["content_updates"] == {"summary": "Better summary"}
+    assert normalized_patch["assessment_updates"][0]["section"] == "mcqs"
+    print("PASS: exact dynamic response schemas, alias/wrapper normalization, missing-section detection, strict patch conversion.")
     print("PASS: overlong Groq digests no longer halt document preparation; overflow and fallback are logged.")
     assert "Source preparation:" in pack_markdown(large)
     assert json.loads(audit_json(large))["document_preparation"]["chunks_completed"] == len(prep["chunks"])
