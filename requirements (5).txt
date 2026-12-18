@@ -1,0 +1,5 @@
+streamlit==1.68.0
+gradio==6.34.0
+groq==1.7.0
+pypdf==6.21.4
+python-docx==1.2.0
