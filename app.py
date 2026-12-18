@@ -22,6 +22,9 @@ CHUNK_SIZE = 5_000
 CONTEXT_BUDGET = 5_000
 MAP_DIGEST_LIMIT = 1_200
 MERGE_DIGEST_LIMIT = 1_400
+# Requested lengths are soft targets, not validation failures. The defensive
+# ceiling keeps merge requests manageable even if the model is verbose.
+DIGEST_HARD_LIMIT = 1_800
 MERGE_BATCH = 3
 MAX_FILE = 10 * 1024 * 1024
 STAGES = [
@@ -429,6 +432,26 @@ class GroqBackend:
         return parsed, getattr(getattr(response, "usage", None), "total_tokens", 0) or 0
 
 
+def fit_digest(digest, maximum=DIGEST_HARD_LIMIT):
+    """Accept moderate overflow; sample ordered excerpts only as a last resort.
+
+    Local extractive fallback is intentionally marked in the audit because
+    omitted details are possible. It does not invent or rewrite source facts.
+    """
+    if len(digest) <= maximum:
+        return digest, False
+    # Divide by whitespace/paragraph where possible. Keep excerpts spread
+    # across the complete digest rather than blindly cutting off its ending.
+    segment_size = min(200, maximum // 4)
+    segments = split_source(digest, size=segment_size)
+    separator = "\n…\n"
+    count = min(len(segments), max(2, (maximum + len(separator)) // (segment_size + len(separator))))
+    indices = [round(i * (len(segments) - 1) / (count - 1)) for i in range(count)]
+    shortened = separator.join(segments[i].strip() for i in indices).strip()
+    assert len(shortened) <= maximum
+    return shortened, True
+
+
 def preparation_task(context, backend, kind, key, label, data, limit, notify, sleep):
     """Process one chunk or merge batch with validation and a durable session checkpoint."""
     prep = context["preparation"]
@@ -441,7 +464,7 @@ def preparation_task(context, backend, kind, key, label, data, limit, notify, sl
             "formulas, steps, numerical values, distinctions and page references when present. "
             "Do not invent facts or citations; retain uncertainty. Keep original technical terms. "
             "Output JSON with exactly one string field: digest. "
-            f"The digest MUST be at most {limit} characters (not words). Use compact bullet-like text."
+            f"Aim for {limit} characters (not words). Prioritize compact, specific bullet-like text."
         )
     else:
         instruction = (
@@ -449,7 +472,7 @@ def preparation_task(context, backend, kind, key, label, data, limit, notify, sl
             "of each input, unique definitions, formulas, significant examples and relevant source markers. "
             "Remove repetition, not whole topics. Do not add facts or claim independent verification. "
             "Output JSON with exactly one string field: digest. "
-            f"The digest MUST be at most {limit} characters (not words)."
+            f"Aim for {limit} characters (not words). Keep coverage and avoid repetition."
         )
     prompt = instruction + "\n\nINPUT DATA (JSON):\n" + json.dumps(data, ensure_ascii=False)
     correction = ""
@@ -461,11 +484,15 @@ def preparation_task(context, backend, kind, key, label, data, limit, notify, sl
             context["total_tokens"] += tokens
             require(isinstance(result, dict) and set(result) == {"digest"} and nonempty(result.get("digest")),
                     "Return one nonempty digest string in a JSON object.")
-            digest = result["digest"].strip()
-            require(len(digest) <= limit, f"Digest exceeds {limit} characters; shorten it without dropping topics.")
+            raw_digest = result["digest"].strip()
+            digest, compacted = fit_digest(raw_digest)
             cache[key] = digest
-            context["events"].append({"stage": "preprocessing", "task": key, "attempt": attempt, "status": "completed"})
-            notify(context, "preprocessing", f"{label} • completed")
+            context["events"].append({
+                "stage": "preprocessing", "task": key, "attempt": attempt, "status": "completed",
+                "original_digest_chars": len(raw_digest), "stored_digest_chars": len(digest),
+                "soft_target_exceeded": len(raw_digest) > limit, "locally_compacted": compacted,
+            })
+            notify(context, "preprocessing", f"{label} • completed" + (" (locally compacted)" if compacted else ""))
             return digest
         except Exception as exc:
             message = safe_error(exc)
@@ -621,6 +648,10 @@ def pack_markdown(context):
     if prep["needed"]:
         parts.append(f"*Source preparation: {len(prep['chunks'])} chunks were summarized and merged. "
                      "The study pack and AI review use a compressed digest, so some details may be omitted.*")
+        compacted = sum(bool(e.get("locally_compacted")) for e in context["events"])
+        if compacted:
+            parts.append(f"*{compacted} unusually long digest(s) required additional local excerpt selection. "
+                         "Consult the original document for full coverage.*")
     parts.append("*AI-generated study material. Verify important claims and answers with your course sources.*")
     return "\n\n".join(parts)
 
@@ -634,6 +665,7 @@ def audit_json(context):
         "automatic_chunking": prep["needed"], "original_chars": prep["original_chars"],
         "chunk_count": len(prep["chunks"]), "chunks_completed": len(prep["mapped"]),
         "merge_steps_completed": len(prep["merged"]), "ready": prep["ready"],
+        "locally_compacted_digests": sum(bool(e.get("locally_compacted")) for e in context["events"]),
         "source_context_chars": prep["source_context_chars"],
         "chunk_summaries": prep["mapped"], "merged_summaries": prep["merged"],
     }
@@ -729,6 +761,9 @@ def run_streamlit():
                         st.info("Merging summaries into one study context…")
                     else:
                         st.caption("Summarizing document chunks before planning.")
+                    compacted = sum(bool(e.get("locally_compacted")) for e in ctx["events"])
+                    if compacted:
+                        st.warning(f"{compacted} unusually long digest(s) were locally compacted; some details may be omitted.")
                     st.caption("Long documents use more API calls; Groq quota limits can pause processing.")
                 else:
                     st.caption("Document preparation: direct input (no chunking required).")
@@ -994,8 +1029,10 @@ def self_test():
             assert data["source_chunk"] == prep["chunks"][index - 1]
             if index == 3 and mode == "chunk_failure":
                 raise FakeRateLimit()
-            # Long enough to force a hierarchical merge.
-            return {"digest": f"Chunk {index}: " + "important concept; " * 58}, 12
+            # Intentionally exceed the previous 1,200-character ceiling.
+            # One unusually verbose chunk also exercises the local fallback.
+            repetitions = 180 if index == 4 else 81
+            return {"digest": f"Chunk {index}: " + "important concept; " * repetitions}, 12
         if stage == "merge":
             first = data["partial_digests"][0]["first_chunk"]
             last = data["partial_digests"][-1]["last_chunk"]
@@ -1003,7 +1040,7 @@ def self_test():
             assert 2 <= len(data["partial_digests"]) <= MERGE_BATCH
             if mode == "merge_failure" and first > 1:
                 raise FakeRateLimit()
-            return {"digest": f"Combined chunks {first} through {last}: " + "essential fact; " * 66}, 15
+            return {"digest": f"Combined chunks {first} through {last}: " + "essential fact; " * 135}, 15
         preparation_calls.append((stage,))
         assert data["source_kind"].startswith("compressed")
         assert len(data["source_notes"]) <= CONTEXT_BUDGET
@@ -1026,6 +1063,14 @@ def self_test():
     assert preparation_calls.count(("chunk", 1)) == 1 and preparation_calls.count(("chunk", 2)) == 1
     assert preparation_calls.count(("merge", 1, 3)) == 1
     assert len(prep["merged"]) >= 3
+    assert any(e.get("locally_compacted") for e in large["events"])
+    assert any(e.get("soft_target_exceeded") and not e.get("locally_compacted") for e in large["events"])
+    assert all(len(d) <= DIGEST_HARD_LIMIT for d in [*prep["mapped"].values(), *prep["merged"].values()])
+    for size in (1_201, 1_800, 1_801, 5_000, 20_000):
+        text = "x" * size
+        result, compacted = fit_digest(text)
+        assert len(result) <= DIGEST_HARD_LIMIT and compacted == (size > DIGEST_HARD_LIMIT)
+    print("PASS: overlong Groq digests no longer halt document preparation; overflow and fallback are logged.")
     assert "Source preparation:" in pack_markdown(large)
     assert json.loads(audit_json(large))["document_preparation"]["chunks_completed"] == len(prep["chunks"])
     print("PASS: automatic chunking of >30,000 characters, lossless splitting, pasted notes, hierarchical merges, chunk and merge resumption, bounded stage context.")
